@@ -145,10 +145,41 @@ fn execute_player_event_hook_command(
 struct RecordingSink {
     backend: Box<dyn Sink>,
     writer: Arc<PMutex<Option<std::io::BufWriter<std::fs::File>>>>,
+    current_track_name: Arc<PMutex<String>>,
+    last_track_name: String,
 }
 
 impl Sink for RecordingSink {
     fn start(&mut self) -> SinkResult<()> {
+        // Check if track has changed
+        let current_name = self.current_track_name.lock().clone();
+        if !current_name.is_empty() && current_name != self.last_track_name {
+            // Create new recording file
+            let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+            let output_dir = std::env::var("HOME").unwrap() + "/.cache/spotify-player/recordings";
+            std::fs::create_dir_all(&output_dir).ok();
+
+            // Sanitize filename
+            let safe_name: String = current_name
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || c == ' ' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+
+            let filename = format!("{}/{}_{}.pcm", output_dir, timestamp, safe_name);
+
+            if let Ok(file) = std::fs::File::create(&filename) {
+                tracing::info!("Recording new track to: {}", filename);
+                *self.writer.lock() = Some(std::io::BufWriter::new(file));
+                self.last_track_name = current_name;
+            }
+        }
+
         self.backend.start()
     }
 
@@ -230,26 +261,20 @@ pub async fn new_connection(
 
     // 在 new_connection 函数中
     let audio_writer = Arc::new(PMutex::new(None::<std::io::BufWriter<std::fs::File>>));
+    let current_track_name = Arc::new(PMutex::new(String::new()));
+
     let audio_writer_clone = audio_writer.clone();
+    let current_track_name_clone = current_track_name.clone();
 
     let backend = move |device: Option<String>, format: AudioFormat| {
-        // 创建输出文件
-        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-        let output_dir = std::env::var("HOME").unwrap() + "/.cache/spotify-player/recordings";
-        std::fs::create_dir_all(&output_dir).ok();
-        let filename = format!("{}/track_{}.pcm", output_dir, timestamp);
-
-        if let Ok(file) = std::fs::File::create(&filename) {
-            tracing::info!("Recording audio to: {}", filename);
-            *audio_writer_clone.lock() = Some(std::io::BufWriter::new(file));
-        }
-
         // 获取原始 backend
         let original_backend = audio_backend::find(None).expect("audio backend")(device, format);
 
         Box::new(RecordingSink {
             backend: original_backend,
             writer: audio_writer_clone.clone(),
+            current_track_name: current_track_name_clone.clone(),
+            last_track_name: String::new(),
         }) as Box<dyn Sink>
     };
 
@@ -262,6 +287,7 @@ pub async fn new_connection(
 
     let player_event_task = tokio::task::spawn({
         let mut channel = player.get_player_event_channel();
+        let current_track_name = current_track_name.clone();
         async move {
             while let Some(event) = channel.recv().await {
                 match PlayerEvent::from_librespot_player_event(event) {
@@ -270,6 +296,43 @@ pub async fn new_connection(
                     }
                     Ok(Some(event)) => {
                         tracing::info!("Got a new player event: {event:?}");
+                        match &event {
+                            PlayerEvent::Changed { playable_id }
+                            | PlayerEvent::Playing { playable_id, .. } => {
+                                // Update current track name from state if available
+                                let player = state.player.read();
+                                if let Some(item) = player.currently_playing() {
+                                    let item_uri = match item {
+                                        rspotify::model::PlayableItem::Track(t) => {
+                                            t.id.as_ref().map(|id| id.uri())
+                                        }
+                                        rspotify::model::PlayableItem::Episode(e) => {
+                                            Some(e.id.uri())
+                                        }
+                                        _ => None,
+                                    };
+
+                                    if let Some(uri) = item_uri {
+                                        if uri == playable_id.uri() {
+                                            let name = match item {
+                                                rspotify::model::PlayableItem::Track(t) => {
+                                                    Some(t.name.clone())
+                                                }
+                                                rspotify::model::PlayableItem::Episode(e) => {
+                                                    Some(e.name.clone())
+                                                }
+                                                _ => None,
+                                            };
+                                            if let Some(n) = name {
+                                                *current_track_name.lock() = n;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+
                         match event {
                             PlayerEvent::Playing { .. } => {
                                 let mut player = state.player.write();
