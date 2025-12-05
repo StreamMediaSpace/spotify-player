@@ -152,47 +152,6 @@ struct RecordingSink {
 impl Sink for RecordingSink {
     fn start(&mut self) -> SinkResult<()> {
         tracing::info!("recording sink start ---->");
-
-        let current_name = self.current_track_name.lock().clone();
-        let is_first_track = self.last_track_name.is_empty();
-
-        if !current_name.is_empty() && (current_name != self.last_track_name || is_first_track) {
-            // Create new recording file
-            let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-            let output_dir = std::env::var("HOME").unwrap() + "/.cache/spotify-player/recordings";
-            std::fs::create_dir_all(&output_dir).ok();
-
-            // Sanitize filename
-            let safe_name: String = current_name
-                .chars()
-                .map(|c| {
-                    if c.is_alphanumeric() || c == ' ' || c == '-' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-
-            let filename = format!("{}/{}_{}.pcm", output_dir, timestamp, safe_name);
-
-            if let Ok(file) = std::fs::File::create(&filename) {
-                tracing::info!("Recording new track to: {}", filename);
-                *self.writer.lock() = Some(std::io::BufWriter::new(file));
-                self.last_track_name = current_name;
-            }
-        } else if is_first_track && self.writer.lock().is_none() {
-            // Fallback: if we don't have a track name yet but need to start recording
-            let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-            let output_dir = std::env::var("HOME").unwrap() + "/.cache/spotify-player/recordings";
-            std::fs::create_dir_all(&output_dir).ok();
-            let filename = format!("{}/track_{}.pcm", output_dir, timestamp);
-            if let Ok(file) = std::fs::File::create(&filename) {
-                tracing::info!("Recording track (unknown name) to: {}", filename);
-                *self.writer.lock() = Some(std::io::BufWriter::new(file));
-            }
-        }
-
         self.backend.start()
     }
 
@@ -201,6 +160,49 @@ impl Sink for RecordingSink {
     }
 
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
+        // Check for track change
+        {
+            let current_name_guard = self.current_track_name.lock();
+            let current_name = current_name_guard.as_str();
+
+            // Condition to create a new file:
+            // 1. We have a valid track name AND it's different from the last one
+            // 2. OR we don't have a file yet (first track, maybe name is empty but we need to start)
+            let name_changed = !current_name.is_empty() && current_name != self.last_track_name;
+            let no_file = self.writer.lock().is_none();
+
+            if name_changed || no_file {
+                let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+                let output_dir =
+                    std::env::var("HOME").unwrap() + "/.cache/spotify-player/recordings";
+                std::fs::create_dir_all(&output_dir).ok();
+
+                let filename = if !current_name.is_empty() {
+                    let safe_name: String = current_name
+                        .chars()
+                        .map(|c| {
+                            if c.is_alphanumeric() || c == ' ' || c == '-' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    format!("{}/{}_{}.pcm", output_dir, timestamp, safe_name)
+                } else {
+                    format!("{}/track_{}.pcm", output_dir, timestamp)
+                };
+
+                if let Ok(file) = std::fs::File::create(&filename) {
+                    tracing::info!("Rotating recording file to: {}", filename);
+                    *self.writer.lock() = Some(std::io::BufWriter::new(file));
+                    if !current_name.is_empty() {
+                        self.last_track_name = current_name.to_string();
+                    }
+                }
+            }
+        }
+
         if let Some(writer) = self.writer.lock().as_mut() {
             match &packet {
                 AudioPacket::Samples(samples) => {
