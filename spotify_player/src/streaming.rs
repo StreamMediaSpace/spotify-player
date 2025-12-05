@@ -6,13 +6,17 @@ use librespot_core::config::DeviceType;
 use librespot_core::{spotify_uri, Session, SpotifyUri};
 use librespot_playback::mixer::MixerConfig;
 use librespot_playback::{
-    audio_backend,
+    audio_backend::{self, Sink, SinkResult},
     config::{AudioFormat, Bitrate, PlayerConfig},
+    convert::Converter,
+    decoder::AudioPacket,
     mixer::{self, Mixer},
     player,
 };
+use parking_lot::Mutex as PMutex;
 use rspotify::model::{EpisodeId, Id, PlayableId, TrackId};
 use serde::Serialize;
+use std::io::Write;
 use std::sync::Arc;
 
 #[cfg(not(any(
@@ -138,6 +142,41 @@ fn execute_player_event_hook_command(
     Ok(())
 }
 
+struct RecordingSink {
+    backend: Box<dyn Sink>,
+    writer: Arc<PMutex<Option<std::io::BufWriter<std::fs::File>>>>,
+}
+
+impl Sink for RecordingSink {
+    fn start(&mut self) -> SinkResult<()> {
+        self.backend.start()
+    }
+
+    fn stop(&mut self) -> SinkResult<()> {
+        self.backend.stop()
+    }
+
+    fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
+        if let Some(writer) = self.writer.lock().as_mut() {
+            match &packet {
+                AudioPacket::Samples(samples) => {
+                    // Save as S16LE PCM
+                    tracing::info!("samples ------------>");
+                    let s16_samples = converter.f64_to_s16(samples);
+                    for sample in s16_samples {
+                        let _ = writer.write_all(&sample.to_le_bytes());
+                    }
+                }
+                AudioPacket::Raw(bytes) => {
+                    tracing::info!("write all bytes ------------>");
+                    let _ = writer.write_all(bytes);
+                }
+            }
+        }
+        self.backend.write(packet, converter)
+    }
+}
+
 /// Create a new streaming connection
 pub async fn new_connection(
     client: AppClient,
@@ -172,7 +211,6 @@ pub async fn new_connection(
     );
     mixer.set_volume(volume);
 
-    let backend = audio_backend::find(None).expect("should be able to find an audio backend");
     let player_config = PlayerConfig {
         bitrate: device
             .bitrate
@@ -187,6 +225,33 @@ pub async fn new_connection(
         "Initializing a new integrated player with device_id={}",
         session.device_id()
     );
+
+    // let backend = audio_backend::find(None).expect("should be able to find an audio backend");
+
+    // 在 new_connection 函数中
+    let audio_writer = Arc::new(PMutex::new(None::<std::io::BufWriter<std::fs::File>>));
+    let audio_writer_clone = audio_writer.clone();
+
+    let backend = move |device: Option<String>, format: AudioFormat| {
+        // 创建输出文件
+        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let output_dir = std::env::var("HOME").unwrap() + "/.cache/spotify-player/recordings";
+        std::fs::create_dir_all(&output_dir).ok();
+        let filename = format!("{}/track_{}.pcm", output_dir, timestamp);
+
+        if let Ok(file) = std::fs::File::create(&filename) {
+            tracing::info!("Recording audio to: {}", filename);
+            *audio_writer_clone.lock() = Some(std::io::BufWriter::new(file));
+        }
+
+        // 获取原始 backend
+        let original_backend = audio_backend::find(None).expect("audio backend")(device, format);
+
+        Box::new(RecordingSink {
+            backend: original_backend,
+            writer: audio_writer_clone.clone(),
+        }) as Box<dyn Sink>
+    };
 
     let player = player::Player::new(
         player_config,
