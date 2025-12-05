@@ -151,9 +151,12 @@ struct RecordingSink {
 
 impl Sink for RecordingSink {
     fn start(&mut self) -> SinkResult<()> {
-        // Check if track has changed
+        tracing::info!("recording sink start ---->");
+
         let current_name = self.current_track_name.lock().clone();
-        if !current_name.is_empty() && current_name != self.last_track_name {
+        let is_first_track = self.last_track_name.is_empty();
+
+        if !current_name.is_empty() && (current_name != self.last_track_name || is_first_track) {
             // Create new recording file
             let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
             let output_dir = std::env::var("HOME").unwrap() + "/.cache/spotify-player/recordings";
@@ -178,6 +181,16 @@ impl Sink for RecordingSink {
                 *self.writer.lock() = Some(std::io::BufWriter::new(file));
                 self.last_track_name = current_name;
             }
+        } else if is_first_track && self.writer.lock().is_none() {
+            // Fallback: if we don't have a track name yet but need to start recording
+            let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+            let output_dir = std::env::var("HOME").unwrap() + "/.cache/spotify-player/recordings";
+            std::fs::create_dir_all(&output_dir).ok();
+            let filename = format!("{}/track_{}.pcm", output_dir, timestamp);
+            if let Ok(file) = std::fs::File::create(&filename) {
+                tracing::info!("Recording track (unknown name) to: {}", filename);
+                *self.writer.lock() = Some(std::io::BufWriter::new(file));
+            }
         }
 
         self.backend.start()
@@ -192,7 +205,7 @@ impl Sink for RecordingSink {
             match &packet {
                 AudioPacket::Samples(samples) => {
                     // Save as S16LE PCM
-                    tracing::info!("samples ------------>");
+                    // tracing::info!("samples ------------>");
                     let s16_samples = converter.f64_to_s16(samples);
                     for sample in s16_samples {
                         let _ = writer.write_all(&sample.to_le_bytes());
@@ -299,7 +312,7 @@ pub async fn new_connection(
                         match &event {
                             PlayerEvent::Changed { playable_id }
                             | PlayerEvent::Playing { playable_id, .. } => {
-                                // Update current track name from state if available
+                                tracing::info!("current play track changed ------>");
                                 let player = state.player.read();
                                 if let Some(item) = player.currently_playing() {
                                     let item_uri = match item {
